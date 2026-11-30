@@ -43,3 +43,50 @@ def test_load_mt5_export(tmp_path):
                  "2026.11.24\t10:00:00\t1.0\t2.0\t0.5\t1.5\t10\t0\t20\n")
     b: Bars = load_csv(str(f))
     assert b.time[0] == T0 and b.high[0] == 2.0
+
+
+def test_two_models_and_walk_forward_run():
+    import random
+    from backtest.run import scalp_model, simulate_models, smc_model, walk_forward
+    from signals.scalp import ScalpParams
+    random.seed(3)
+    rows, p = [], 2000.0
+    for i in range(3000):
+        o = p
+        p += random.gauss(0.02 if (i // 400) % 2 == 0 else -0.02, 0.6)
+        rows.append((max(o, p) + abs(random.gauss(0, .3)), min(o, p) - abs(random.gauss(0, .3)), p))
+    m1 = make_bars(rows)
+    trades = simulate_models(m1, [smc_model(PARAMS), scalp_model(ScalpParams())], 0.2, "always", {})
+    assert {t.model for t in trades} <= {"smc", "scalp"}
+    assert all(a.exit_time <= b.entry_time for a, b in zip(trades, trades[1:]))  # one at a time
+    cfg = {"strategy": {}, "strategies": {"scalp": {}}, "risk": {}}
+    lines, best = walk_forward(m1, cfg, 0.2, "always")
+    assert any(l.startswith("Train") for l in lines) and best.reward_risk in (1.0, 1.2, 1.5)
+
+
+def test_backtest_applies_live_filters():
+    from backtest.run import simulate_models, smc_model
+    base = simulate_models(_history(), [smc_model(PARAMS)], 0.05, "always", {})
+    assert base
+    strict = simulate_models(_history(), [smc_model(PARAMS, {"max_spread_to_sl": 0.001})],
+                             0.05, "always", {})
+    assert strict == []
+
+
+def test_named_scalp_model_and_its_filters():
+    import random
+    from backtest.run import scalp_model, simulate_models
+    from signals.scalp import ScalpParams
+    random.seed(3)
+    rows, p = [], 2000.0
+    for i in range(3000):
+        o = p
+        p += random.gauss(0.02 if (i // 400) % 2 == 0 else -0.02, 0.6)
+        rows.append((max(o, p) + abs(random.gauss(0, .3)), min(o, p) - abs(random.gauss(0, .3)), p))
+    m1 = make_bars(rows)
+    run = lambda cfg: simulate_models(m1, [scalp_model(ScalpParams(), cfg, "btc_scalp")], 0.2,
+                                      "always", {})
+    trades = run({})
+    assert trades and {t.model for t in trades} == {"btc_scalp"}
+    assert run({"hours": "00:00-00:01"}) == []
+    assert len(run({"min_trend_atr": 0.5})) < len(trades)

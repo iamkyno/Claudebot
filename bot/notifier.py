@@ -52,9 +52,9 @@ class Notifier:
         except (OSError, subprocess.TimeoutExpired) as e:
             log.warning(f"iMessage send failed: {e}")
 
-    def trade_opened(self, mode, symbol, side, volume, price, sl, tp, reason):
-        self.send(f"[{mode}] {side.upper()} {volume} {symbol} @ {price:.5g}\n"
+    def trade_opened(self, mode, symbol, side, volume, price, sl, tp, reason, model="smc"):
+        self.send(f"[{mode}] {model.upper()} {side.upper()} {volume} {symbol} @ {price:.5g}\n"
                   f"SL {sl:.5g}  TP {tp:.5g}\n{reason}")
 
-    def trade_closed(self, mode, symbol, profit):
-        self.send(f"[{mode}] CLOSED {symbol}  P/L {profit:+.2f}")
+    def trade_closed(self, mode, symbol, profit, model="smc"):
+        self.send(f"[{mode}] {model.upper()} CLOSED {symbol}  P/L {profit:+.2f}")

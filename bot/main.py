@@ -53,13 +53,21 @@ def main(argv=None):
     journal = Journal(ROOT / cfg.get("journal", {}).get("path", "journal/journal.db"))
     engine = Engine(cfg, client, executor, journal, notifier, root=ROOT)
     notifier.send(f"Bot started in {mode} mode on account {acct.login}")
+    dash = cfg.get("dashboard", {})
+    if dash.get("enabled", True) and not args.once:
+        from dashboard.server import start_in_background
+        url = start_in_background(ROOT, dash.get("port", 8080))
+        if url:
+            log.info(f"Dashboard: {url}")
 
     try:
         while True:
             try:
                 engine.run_once()
-            except Exception:
+            except Exception as e:
                 log.exception("pass failed")
+                engine.record_error(str(e))
+                engine.write_status(engine.now())
             if args.once:
                 break
             time.sleep(cfg.get("loop_seconds", 5))

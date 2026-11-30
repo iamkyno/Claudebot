@@ -1,4 +1,4 @@
-# Exness SMC scalper — MetaTrader 5
+# Exness scalper: SMC + fast M1 pullback scalp (Exness Trader API)
 #
 # mode:
 #   dry-run  reads live prices and logs "would BUY 0.01 XAUUSD SL… TP…", sends nothing (default).
@@ -9,7 +9,7 @@
 # python -m bot.setup fills live_account_id after you confirm the account number.
 mode: live
 allow_live: true
-live_account_id: ""
+live_account_id: "10000906761"
 
 api:
   user_agent: Claudebot/2.0    # Exness asks for a meaningful User-Agent
@@ -47,15 +47,76 @@ strategy:
   reward_risk: 1.8             # TP = 1.8R
   atr_period: 14
 
+# Which entry models run. Each closed M1 candle is checked by every enabled model;
+# SMC goes first, and the 1-open-position-per-symbol rule applies to both.
+strategies:
+  # Filters (signals/filters.py) were checked on 30 days of real bid/ask data, 27 Oct - 26 Nov
+  # 2026: picked on the first 20 days, kept only if they also helped on the last 10.
+  smc:
+    enabled: true
+    enabled_symbols: [XAUUSD]    # BTC: -18R, and no BTC-only rule fixed it -> signal-only
+    require_ema_trend: true      # skip when the M5 EMA20/50 trend points against the trade
+    max_run_atr: 0               # pullback-only: skip if price already ran toward the trade (15 min)
+  # Fast M1 trend-pullback scalp, long example (shorts mirror it):
+  #   M5 EMA20 > EMA50 -> price dips to the M1 EMA21 -> a bullish candle reclaims the EMA9
+  #   and breaks the previous high -> buy. Stop under the dip, target reward_risk x stop.
+  scalp:
+    enabled: true
+    # Walk-forward on 30 days (26 Nov 2026), last 10 days untouched by tuning:
+    #   XAUUSD +1.22R over 63 trades (PF 1.04)  -> trades
+    #   BTCUSD -18R over 108 trades (PF 0.72)   -> BTC gets its own model, btc_scalp
+    symbols: [XAUUSD]            # runs only on gold
+    max_trades_per_day: 10
+    max_hold_minutes: 15
+    reward_risk: 1.0             # tuned on 27 Oct - 17 Nov XAUUSD
+    pullback_bars: 8
+    trend_fast: 20
+    trend_slow: 50
+    ema_fast: 9
+    ema_pullback: 21
+    touch_atr: 0.1
+    sl_buffer_atr: 0.1
+    min_sl_atr: 0.5
+    max_sl_atr: 2.0
+    max_spread_to_sl: 0.10       # skip when the spread is over 10% of the stop
+    min_atr_percentile: 33       # skip quiet markets: M1 volatility in the bottom third of 24h
+    max_run_atr: 0               # pullback-only: skip if price already ran toward the trade (15 min)
+  # BTC's own scalp: same entry and filters as scalp above (it copies every scalp setting),
+  # plus BTC-specific rules from a post-mortem of BTC's losses (27 Oct - 26 Nov 2026).
+  # 59% of BTC's stopped-out trades kept going >1R past the stop: the losses were wrong
+  # direction, not stops too tight. 290 variants were tried on the first 20 days and
+  # checked on the last 10; this was one of the few that stayed positive (small sample).
+  btc_scalp:
+    type: scalp
+    enabled: true
+    symbols: [BTCUSD]            # runs only on BTC
+    hours: "04:00-20:00"         # SAST; 20:00-04:00 lost on BTC in both periods
+    min_trend_atr: 0.5           # M5 EMA20/50 gap at least 0.5 ATR: a firm trend, not a drift
+    reward_risk: 1.5             # BTC needed room: 1.0R targets lost to the spread
+    max_hold_minutes: 30
+    max_trades_per_day: 5
+
 risk:
-  risk_per_trade_pct: 0.5      # % of equity lost if the stop is hit
+  # sizing: fixed  -> always fixed_lots, but skip a trade that would lose more than
+  #                   max_risk_usd at its stop (for small accounts)
+  # sizing: percent -> risk_per_trade_pct of equity, capped at max_lots_per_trade
+  sizing: fixed
+  fixed_lots: 0.01
+  max_risk_usd: 5.0            # gold stops at 0.01 lots are mostly $3-4; $2 skipped ~90% of setups
+  risk_per_trade_pct: 0.5      # % of equity lost if the stop is hit (percent sizing)
   max_lots_per_trade: 0.01     # hard cap while testing; raise it deliberately
-  max_trades_per_day: 6        # per SAST day, all symbols
+  max_trades_per_day: 10        # per SAST day, all symbols
   max_daily_loss_pct: 2.0      # equity drawdown from the SAST day's start that halts trading
+  max_daily_loss_usd: 3.0      # if set, this dollar loss halts trading instead of the %
   max_spread_to_sl: 0.25       # skip if spread > 25% of the stop distance
   max_open_per_symbol: 1
+  loss_cooldown_minutes: 30    # after a loss, no new trade in that direction on that symbol for 30 min
   max_hold_minutes: 30         # close a scalp that hasn't resolved by then
   kill_file: KILL              # create a file named KILL in this folder to halt new trades
+
+dashboard:
+  enabled: true               # http://127.0.0.1:8080, local only
+  port: 8080
 
 journal:
   path: journal/journal.db
@@ -64,6 +125,6 @@ imessage:
   enabled: false               # recipient (phone or Apple ID email) goes in .env as IMESSAGE_TO
 
 backtest:
-  spread:                      # price units, used when the data has no spread column
-    XAUUSD: 0.20
-    BTCUSD: 15.0
+  spread:                      # price units; medians from real bid/ask candles, Oct-Nov 2026
+    XAUUSD: 0.24
+    BTCUSD: 6.4

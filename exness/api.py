@@ -127,7 +127,8 @@ def urllib_transport(method: str, url: str, headers: dict, body: bytes | None,
 class RateLimiter:
     """Client-side sliding windows from GET /limits (the API reports no remaining quota)."""
 
-    def __init__(self, clock=time.monotonic, sleep=time.sleep):
+    def __init__(self, clock=time.monotonic, sleep=time.sleep, margin: float = 1.5):
+        self.margin = margin  # stretch each window: network jitter bunches requests up
         self.rules: dict[str, tuple[int, float]] = {}
         self._hits: dict[str, deque] = {}
         self.clock, self.sleep = clock, sleep
@@ -136,11 +137,12 @@ class RateLimiter:
         rest = (limits.get("limits") or {}).get("rest") or {}
         g = rest.get("global_account_rate")
         if g:
-            self.rules["*"] = (int(g["limit"]), float(g["window_seconds"]))
+            self.rules["*"] = (int(g["limit"]), float(g["window_seconds"]) * self.margin)
         for m in rest.get("methods") or []:
             r = m.get("rate_limit")
             if r:
-                self.rules[m["api_operation_id"]] = (int(r["limit"]), float(r["window_seconds"]))
+                self.rules[m["api_operation_id"]] = (int(r["limit"]),
+                                                     float(r["window_seconds"]) * self.margin)
 
     def acquire(self, op: str):
         for k in ("*", op):
@@ -168,7 +170,10 @@ def _parse_time(s: str) -> datetime:
 
 
 def _https_origin(value: str) -> str:
-    u = urllib.parse.urlsplit(value.strip())
+    value = value.strip()
+    if "://" not in value:  # a bare host like api.exness.com, as the DNS widget shows it
+        value = "https://" + value
+    u = urllib.parse.urlsplit(value)
     if u.scheme != "https" or not u.hostname or u.username or u.password or \
             u.path not in ("", "/") or u.query or u.fragment:
         raise ExnessApiError(f"Expected an https:// host with no path, got {value!r}")
@@ -218,9 +223,19 @@ class ExnessApi:
         headers["Accept"] = "application/json"
         if body is not None:
             headers["Content-Type"] = "application/json"
-        self.limiter.acquire(op)
-        status, ctype, data = self._transport(method, (base or self.access_point) + path_q,
-                                              headers, raw if body is not None else None)
+        for attempt in range(3):
+            if attempt:  # fresh timestamp + signature for the retry
+                headers.update(signed_headers(self.api_key, self.key, method, path_q, raw, idem))
+            self.limiter.acquire(op)
+            status, ctype, data = self._transport(method, (base or self.access_point) + path_q,
+                                                  headers, raw if body is not None else None)
+            # Exness: on 401 rebuild the signature and retry; on 429 wait. Reads only,
+            # so an order is never sent twice.
+            if status not in (401, 429) or mutating or attempt == 2:
+                break
+            why = "rate limited" if status == 429 else "auth refused (transient?)"
+            log.warning(f"{op}: {why}, retrying in {1.5 * (attempt + 1):.1f}s")
+            self._sleep(1.5 * (attempt + 1))
         if "json" not in ctype.lower():
             raise ExnessApiError(f"{method} {path}: HTTP {status}, non-JSON response "
                                  "(edge/Gateway layer; check host, User-Agent, IP allowlist)",

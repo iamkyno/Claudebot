@@ -11,7 +11,7 @@ Stop goes under the sweep wick, target is reward_risk x the stop distance.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from datetime import datetime
 
 
@@ -63,20 +63,22 @@ class Signal:
     entry: float         # close of the trigger bar (repriced to bid/ask before sending)
     sl: float
     tp: float
-    swept: float         # liquidity level that was taken
-    broken: float        # structure level that was broken
-    fvg: tuple[float, float]  # (bottom, top)
+    swept: float         # SMC: liquidity level taken; scalp: pullback extreme
+    broken: float        # SMC: structure level broken; scalp: fast EMA at the trigger
+    fvg: tuple[float, float]  # SMC: (bottom, top) of the gap; scalp: (0, 0)
     setup_key: str       # unique per setup, so one setup trades once
+    model: str = "smc"   # which entry model produced it
+    why: str = ""        # human-readable reason; SMC builds its own
 
     def mirrored(self) -> "Signal":
-        return Signal(self.side, -self.entry, -self.sl, -self.tp, -self.swept, -self.broken,
-                      (-self.fvg[1], -self.fvg[0]), self.setup_key)
+        return replace(self, entry=-self.entry, sl=-self.sl, tp=-self.tp, swept=-self.swept,
+                       broken=-self.broken, fvg=(-self.fvg[1], -self.fvg[0]))
 
     def repriced(self, entry: float, reward_risk: float) -> "Signal":
         """Keep the stop, move the entry to the real fill price, rebuild the target."""
         risk = entry - self.sl if self.side == "buy" else self.sl - entry
         tp = entry + reward_risk * risk if self.side == "buy" else entry - reward_risk * risk
-        return Signal(self.side, entry, self.sl, tp, self.swept, self.broken, self.fvg, self.setup_key)
+        return replace(self, entry=entry, tp=tp)
 
     @property
     def risk(self) -> float:
@@ -84,6 +86,8 @@ class Signal:
 
     @property
     def reason(self) -> str:
+        if self.model != "smc":
+            return self.why or self.model
         return (f"swept {self.swept:.5g}, broke {self.broken:.5g}, "
                 f"retest FVG {self.fvg[0]:.5g}-{self.fvg[1]:.5g}")
 

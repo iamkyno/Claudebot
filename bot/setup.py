@@ -1,5 +1,6 @@
 """
-python -m bot.setup            # paste your Exness key details, test them, pin the live account
+python -m bot.setup            # asks only for keys missing from .env, tests them, pins the live account
+python -m bot.setup --reset    # re-enter every key
 python -m bot.setup --check    # just test the keys already in .env
 
 Secrets are typed into hidden prompts and written only to .env (mode 600).
@@ -51,16 +52,28 @@ def _ask(label: str, current: str, secret: bool = False) -> str:
     return value or current
 
 
-def prompt_keys():
+def prompt_keys(reset: bool = False) -> bool:
+    """Ask only for values missing from .env (all of them with reset). False = nothing asked."""
     env = _read_env()
+    have_key = env.get("EXN_PRIVATE_KEY") or env.get("EXN_PRIVATE_KEY_FILE")
+    if not reset and all(env.get(k) for k in KEYS if k != "EXN_PRIVATE_KEY") and have_key:
+        print("Using the Exness keys in .env (python -m bot.setup --reset to re-enter them).\n")
+        return False
     print("From Exness Personal Area > Key Management.\n")
-    api_key = _ask("API key (exnsk-...)", env.get("EXN_API_KEY", ""))
-    private = _ask("Private signing key (128 hex chars; hidden)", env.get("EXN_PRIVATE_KEY", ""),
-                   secret=True)
-    account = _ask("Trading account ID", env.get("EXN_ACCOUNT_ID", ""))
-    gateway = _ask("Gateway host from the DNS widget (https://...)",
-                   env.get("EXN_DISCOVERY_BASE_URL", ""))
-    load_signing_key(private)  # fail now on a bad paste, before anything is written
+
+    def get(key, label, secret=False):
+        if env.get(key) and not reset:
+            return env[key]
+        return _ask(label, env.get(key, ""), secret)
+
+    api_key = get("EXN_API_KEY", "API key (exnsk-...)")
+    private = env.get("EXN_PRIVATE_KEY", "")
+    if reset or not have_key:
+        private = _ask("Private signing key (128 hex chars; hidden)", private, secret=True)
+    account = get("EXN_ACCOUNT_ID", "Trading account ID")
+    gateway = get("EXN_DISCOVERY_BASE_URL", "Gateway host from the DNS widget (https://...)")
+    if private:
+        load_signing_key(private)  # fail now on a bad paste, before anything is written
     if not re.fullmatch(r"[1-9][0-9]*", account):
         raise ExnessApiError("The account ID should be digits only")
     _write_env({"EXN_API_KEY": api_key, "EXN_PRIVATE_KEY": private, "EXN_ACCOUNT_ID": account,
@@ -68,6 +81,7 @@ def prompt_keys():
     for k in KEYS:  # make this process see the new values
         os.environ[k] = _read_env()[k]
     print(f"Saved to {ENV_PATH} (only you can read it).\n")
+    return True
 
 
 def check() -> str:
@@ -107,20 +121,24 @@ def pin_live(account_id: str):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("--check", action="store_true", help="only test the keys in .env")
+    ap.add_argument("--reset", action="store_true", help="re-enter every key")
     args = ap.parse_args(argv)
     try:
         if not args.check:
-            prompt_keys()
+            prompt_keys(args.reset)
         account = check()
     except (ExnessApiError, OSError) as e:
         sys.exit(f"\nSetup failed: {e}")
     if args.check:
         return
     cfg = load_config()
+    if str(cfg.get("live_account_id") or "") == str(account) and cfg.get("allow_live"):
+        print(f"\nLive trading already pinned to account {account}. Start it with ./run.sh")
+        return
     print(f"\nRisk: {cfg['risk'].get('risk_per_trade_pct')}% per trade, capped at "
           f"{cfg['risk'].get('max_lots_per_trade')} lots.")
     answer = input(f"Trade REAL orders on account {account}? Type the account number to confirm: ")
-    if answer.strip() == str(account):
+    if answer.strip().strip("#?. ") == str(account):
         pin_live(account)
         print("Start it with ./run.sh")
     else:

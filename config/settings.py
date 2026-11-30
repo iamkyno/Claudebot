@@ -43,3 +43,22 @@ def exness_credentials() -> dict:
 
 def imessage_recipient() -> str:
     return _env("IMESSAGE_TO")
+
+
+def strategy_models(cfg: dict) -> list[tuple[str, str, dict]]:
+    """(name, kind, settings) for each entry model, in the order the bot checks them.
+    SMC merges `strategy:` with `strategies.smc`. Any other `strategies.<name>` with
+    `type: scalp` (e.g. btc_scalp) starts from the scalp settings and overrides them;
+    it does not inherit scalp's enabled/symbol switches."""
+    strategies = cfg.get("strategies") or {}
+    scalp = strategies.get("scalp") or {}
+    out = [("smc", "smc", {**(cfg.get("strategy") or {}), **(strategies.get("smc") or {})}),
+           ("scalp", "scalp", scalp)]
+    for name, m in strategies.items():
+        if name in ("smc", "scalp"):
+            continue
+        if not isinstance(m, dict) or m.get("type") != "scalp":
+            raise ValueError(f"strategies.{name}: set type: scalp (the only model type it can copy)")
+        base = {k: v for k, v in scalp.items() if k not in ("enabled", "enabled_symbols", "symbols")}
+        out.append((name, "scalp", {**base, **m}))
+    return out

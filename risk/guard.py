@@ -31,6 +31,9 @@ class Context:
     day_start_equity: float
     trades_today: int
     open_positions: int
+    model: str = ""                  # entry model of the signal being checked
+    model_trades_today: int = 0
+    model_max_trades: int | None = None
 
 
 @dataclass(frozen=True)
@@ -85,23 +88,32 @@ class RiskGuard:
     def __init__(self, cfg: dict, root: Path | None = None):
         self.max_trades = cfg.get("max_trades_per_day", 6)
         self.max_daily_loss_pct = cfg.get("max_daily_loss_pct", 2.0)
+        self.max_daily_loss_usd = cfg.get("max_daily_loss_usd")
         self.max_spread_to_sl = cfg.get("max_spread_to_sl", 0.25)
         self.max_open = cfg.get("max_open_per_symbol", 1)
         self.kill_file = (root or Path.cwd()) / cfg.get("kill_file", "KILL")
 
     def daily_loss_hit(self, ctx: Context) -> bool:
+        """Either limit, whichever comes first. With fixed lots on a small account the
+        percentage alone would stop trading after one loss, so a dollar limit can apply."""
         if ctx.day_start_equity <= 0:
             return False
-        dd = (ctx.equity - ctx.day_start_equity) / ctx.day_start_equity * 100
-        return dd <= -self.max_daily_loss_pct
+        loss = ctx.day_start_equity - ctx.equity
+        if self.max_daily_loss_usd is not None:
+            return loss >= float(self.max_daily_loss_usd)
+        return loss / ctx.day_start_equity * 100 >= self.max_daily_loss_pct
 
     def evaluate(self, signal, ctx: Context, sessions, spec: SymbolSpec) -> Decision:
         if self.kill_file.exists():
             return Decision(False, f"kill switch file {self.kill_file.name} present")
         if self.daily_loss_hit(ctx):
-            return Decision(False, f"daily loss limit {self.max_daily_loss_pct}% reached")
+            limit = (f"${self.max_daily_loss_usd}" if self.max_daily_loss_usd is not None
+                     else f"{self.max_daily_loss_pct}%")
+            return Decision(False, f"daily loss limit {limit} reached")
         if ctx.trades_today >= self.max_trades:
             return Decision(False, f"{self.max_trades} trades already today")
+        if ctx.model_max_trades is not None and ctx.model_trades_today >= ctx.model_max_trades:
+            return Decision(False, f"{ctx.model_max_trades} {ctx.model} trades already today")
         if not in_session(ctx.now_utc, sessions):
             return Decision(False, "outside trading hours")
         if ctx.open_positions >= self.max_open:
@@ -115,3 +127,23 @@ class RiskGuard:
            (signal.side == "sell" and signal.sl <= signal.entry):
             return Decision(False, "price already through the stop")
         return Decision(True)
+
+
+def risk_usd(entry: float, sl: float, spec: SymbolSpec, lots: float) -> float:
+    """Account-currency loss if the stop is hit with `lots`."""
+    if spec.tick_size <= 0:
+        return float("inf")
+    return abs(entry - sl) / spec.tick_size * spec.tick_value * lots
+
+
+def fixed_lot(entry: float, sl: float, spec: SymbolSpec, lots: float,
+              max_risk_usd: float | None) -> tuple[float, str]:
+    """`lots` (at least the broker minimum, on its step), or 0 and why if it risks too much."""
+    lots = max(lots, spec.volume_min)
+    if spec.volume_step > 0:
+        lots = round(round(lots / spec.volume_step) * spec.volume_step, 8)
+    lots = min(lots, spec.volume_max)
+    r = risk_usd(entry, sl, spec, lots)
+    if max_risk_usd is not None and r > max_risk_usd:
+        return 0.0, f"{lots} lots would risk ${r:.2f}, cap ${max_risk_usd:.2f}"
+    return lots, ""

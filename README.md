@@ -1,7 +1,7 @@
-# Claudebot — Exness SMC Scalper (Exness Trader API)
+# Claudebot — Exness Scalper (Exness Trader API)
 
-Scalps **XAUUSD** and **BTCUSD** on Exness using smart-money concepts: M5 market structure
-sets the direction, M1 times the entry. Built from the
+Scalps **XAUUSD** and **BTCUSD** on Exness with two entry models: a smart-money-concepts
+setup and a faster M1 trend-pullback scalp. Built from the
 [Exness Scalping Execution Script plan](https://claude.ai/artifact/KpyhnAw33Q7hPt3LtrVn6v).
 
 It runs in plain Python on your Mac and talks to the
@@ -10,27 +10,53 @@ installed: no MetaTrader, no Wine, no unsigned apps. Alerts go to your phone ove
 
 ## How a trade happens
 
+Every closed M1 candle is checked by both models, SMC first. Only one trade per symbol can be
+open at a time. Every number below is in `config/config.yaml`.
+
+**SMC** (M5 structure sets the direction, M1 times the entry)
+
 | Step | Rule |
 | --- | --- |
 | 1. Bias (M5) | Direction of the last close through a confirmed M5 swing point |
 | 2. Liquidity sweep (M1) | Price wicks past the last swing low (long) / high (short), by at most 1.5 ATR |
 | 3. Change of character | M1 closes through the swing high/low that came before the sweep |
 | 4. FVG retest | First pullback into the fair value gap left by that move triggers a market order |
-| Stop / target | Stop beyond the sweep wick (+0.1 ATR, at least 0.5 ATR); target 1.8R |
+| Stop / target | Stop beyond the sweep wick (+0.1 ATR, at least 0.5 ATR); target 1.8R; closed after 30 min |
 
-Each setup trades once. Every number above is in `config/config.yaml`.
+**Scalp** (M1 trend pullback)
+
+| Step | Rule |
+| --- | --- |
+| 1. Trend (M5) | EMA20 above EMA50 and price above EMA50 (shorts: the mirror) |
+| 2. Pullback (M1) | Price dips to the EMA21 within the last 8 candles |
+| 3. Trigger | A bullish candle closes back above the EMA9 and the previous candle's high |
+| Stop / target | Under the pullback low, 0.5–2 ATR; target 1R; closed after 15 min |
+
+**Filters** (`signals/filters.py`, the same code in the live bot and the backtest). They were
+chosen on 30 days of real bid/ask data: picked on the first 20 days, kept only where they also
+helped on the last 10.
+
+- SMC: skipped when the M5 EMA20/50 trend points against the trade.
+- Scalp: skipped when the spread is over 10% of the stop, or the market is quiet (M1
+  volatility in the bottom third of the last 24 hours).
+- BTC has its own model, **`btc_scalp`** (`strategies.btc_scalp`, `type: scalp`). It copies
+  every scalp setting, then adds BTC-only rules: trade 04:00–20:00 SAST only (`hours`), a firm
+  M5 trend (`min_trend_atr: 0.5`), a 1.5R target and a 30-minute hold. `symbols:` limits where
+  a model runs at all. SMC only logs signals on BTC; nothing fixed its BTC losses in testing.
+
+Each setup trades once.
 
 ## Risk guard (checked before every order)
 
-- 0.5% of equity risked per trade, lots rounded down, and **capped at 0.01 lots** until you
-  raise `max_lots_per_trade`
-- Spread must be under 25% of the stop distance
-- At most 6 trades per SAST day, and 1 open position per symbol
-- Trading halts for the day at a 2% equity drawdown from the SAST day's start (stored, so a
-  restart doesn't reset it)
+- Fixed **0.01 lots** per trade, skipped if that would lose more than **$2** at the stop
+  (`sizing: fixed`). `sizing: percent` sizes by `risk_per_trade_pct` of equity instead
+- Spread must be under 25% of the stop distance (10% for the scalp)
+- At most 10 trades per SAST day (10 for the scalp), and 1 open position per symbol
+- Trading halts for the day after a **$3** loss from the SAST day's start equity
+  (`max_daily_loss_usd`; without it, 2%). Stored, so a restart doesn't reset it
 - Session hours: gold Mon–Fri 09:00–22:00 SAST, BTC 24/7
-- Time stop: a scalp still open after 30 minutes is closed
-- Kill switch: create a file called `KILL` in the project folder and no new trades open
+- Kill switch: create a file called `KILL` in the project folder (or press **Pause new
+  trades** on the dashboard) and no new trades open
 
 ## Modes and why they're safe
 
@@ -85,6 +111,15 @@ alert makes macOS ask whether Terminal may control Messages: allow it.
 4. Run `./run.sh --mode live`, watch the first 0.01-lot order appear in your Exness terminal,
    and close it if you want.
 
+## Dashboard
+
+`./run.sh` also starts a local dashboard at **http://127.0.0.1:8080**. It shows whether the bot
+is running (heartbeat), equity and today's P/L against the daily loss limit, trades today, each
+symbol's last candle, bias and status, every order and signal (with the reason a signal was
+skipped), and the live log. Its **Pause new trades** button toggles the `KILL` file. It listens on
+your Mac only (`127.0.0.1`). Turn it off or change the port under `dashboard:` in the config, or
+run it on its own with `python -m dashboard.server`.
+
 ## Custom indicator (MetaTrader 5)
 
 `indicators/ClaudebotSMC.mq5` draws the same setups on a chart: buy/sell arrows, the FVG box,
@@ -102,8 +137,9 @@ Replays M1 history through the same signal and risk code. Results are in R (mult
 stop distance). The API serves a year of M1 history.
 
 ```bash
-python -m backtest.run --symbol XAUUSD --api --days 30
+python -m backtest.run --symbol XAUUSD --api --days 30 --strategy both
 python -m backtest.run --symbol XAUUSD --csv XAUUSD_M1.csv --trades-csv trades.csv
+python -m backtest.run --symbol XAUUSD --api --days 30 --walk-forward   # tune on 20 days, test on 10
 ```
 
 Fills are at the next bar's open, with the spread from `backtest.spread`. When a stop and a

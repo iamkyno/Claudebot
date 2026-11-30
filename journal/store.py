@@ -49,14 +49,20 @@ class Journal:
         self.db = sqlite3.connect(str(path))
         self.db.row_factory = sqlite3.Row
         self.db.executescript(_SCHEMA)
+        for table in ("signals", "orders"):  # journals from before there were two models
+            cols = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
+            if "strategy" not in cols:
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN strategy TEXT NOT NULL "
+                                "DEFAULT 'smc'")
+        self.db.commit()
 
     def record_signal(self, mode, symbol, sig, ts: datetime) -> int | None:
         """Returns the new id, or None if this setup was already journaled."""
         cur = self.db.execute(
-            "INSERT OR IGNORE INTO signals (ts, mode, symbol, side, entry, sl, tp, reason, setup_key)"
-            " VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT OR IGNORE INTO signals (ts, mode, symbol, side, entry, sl, tp, reason, setup_key,"
+            " strategy) VALUES (?,?,?,?,?,?,?,?,?,?)",
             (ts.isoformat(), mode, symbol, sig.side, sig.entry, sig.sl, sig.tp, sig.reason,
-             sig.setup_key))
+             sig.setup_key, getattr(sig, "model", "smc")))
         self.db.commit()
         return cur.lastrowid if cur.rowcount else None
 
@@ -66,13 +72,13 @@ class Journal:
         self.db.commit()
 
     def record_order(self, signal_id, mode, symbol, side, volume, price, sl, tp, ticket,
-                     opened_at: datetime) -> int:
+                     opened_at: datetime, strategy: str = "smc") -> int:
         status = "dry-run" if mode == "dry-run" else "open"
         cur = self.db.execute(
             "INSERT INTO orders (signal_id, mode, symbol, side, volume, price, sl, tp, ticket,"
-            " status, opened_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            " status, opened_at, strategy) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (signal_id, mode, symbol, side, volume, price, sl, tp, ticket, status,
-             opened_at.isoformat()))
+             opened_at.isoformat(), strategy))
         self.db.commit()
         return cur.lastrowid
 
@@ -87,12 +93,23 @@ class Journal:
             (closed_at.isoformat(), exit_price, profit, order_id))
         self.db.commit()
 
-    def orders_since(self, mode: str, since: datetime, symbol: str | None = None) -> int:
+    def last_closed(self, mode: str, symbol: str):
+        """Most recently closed order on a symbol, or None."""
+        return self.db.execute(
+            "SELECT side, profit, closed_at FROM orders WHERE mode=? AND symbol=? AND "
+            "status='closed' AND closed_at IS NOT NULL ORDER BY closed_at DESC LIMIT 1",
+            (mode, symbol)).fetchone()
+
+    def orders_since(self, mode: str, since: datetime, symbol: str | None = None,
+                     strategy: str | None = None) -> int:
         q = "SELECT COUNT(*) FROM orders WHERE mode=? AND opened_at>=?"
         args = [mode, since.isoformat()]
         if symbol:
             q += " AND symbol=?"
             args.append(symbol)
+        if strategy:
+            q += " AND strategy=?"
+            args.append(strategy)
         return self.db.execute(q, args).fetchone()[0]
 
     def day_start_equity(self, day: str, mode: str, equity_now: float) -> float:

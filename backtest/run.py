@@ -14,11 +14,14 @@ from __future__ import annotations
 
 import argparse
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 
-from config.settings import load_config
-from risk.guard import in_session, sast_day_start
+from config.settings import load_config, strategy_models
+from risk.guard import SAST, in_session, sast_day_start
+from signals.filters import (ATR_LOOKBACK, atr_percentile, atr_series, check, ema_trend_dir, run_atr,
+                             trend_strength)
+from signals.scalp import ScalpParams, find_scalp
 from signals.smc import Bars, SmcParams, find_entry, structure_bias
 
 
@@ -32,6 +35,7 @@ class Trade:
     exit_time: datetime | None = None
     exit: float | None = None
     outcome: str = ""
+    model: str = "smc"
 
     @property
     def r(self) -> float:
@@ -80,29 +84,63 @@ def to_m5(m1: Bars) -> tuple[Bars, list[int]]:
     return Bars(t, o, h, l, c), last
 
 
+def smc_model(params: SmcParams, cfg: dict | None = None) -> dict:
+    cache = {}
+
+    def fn(m1w, m5w, m5_key):
+        if cache.get("key") != m5_key:  # bias only changes when an M5 bar closes
+            cache["key"], cache["bias"] = m5_key, structure_bias(m5w, params.trend_swing_length)
+        return find_entry(m1w, cache["bias"], params)
+
+    cfg = cfg or {}
+    return {"name": "smc", "fn": fn, "rr": params.reward_risk, "cfg": cfg,
+            "hold": cfg.get("max_hold_minutes"), "max_trades": cfg.get("max_trades_per_day")}
+
+
+def scalp_model(params: ScalpParams, cfg: dict | None = None, name: str = "scalp") -> dict:
+    cfg = cfg or {}
+    return {"name": name, "fn": lambda m1w, m5w, _k: find_scalp(m1w, m5w, params, name),
+            "rr": params.reward_risk, "hold": cfg.get("max_hold_minutes", 15), "cfg": cfg,
+            "max_trades": cfg.get("max_trades_per_day")}
+
+
 def simulate(m1: Bars, params: SmcParams, spread: float, sessions, risk_cfg: dict,
              entry_bars: int = 150, trend_bars: int = 300) -> list[Trade]:
+    """SMC only (kept for existing callers)."""
+    return simulate_models(m1, [smc_model(params)], spread, sessions, risk_cfg, entry_bars,
+                           trend_bars)
+
+
+def simulate_models(m1: Bars, models: list[dict], spread: float, sessions, risk_cfg: dict,
+                    entry_bars: int = 150, trend_bars: int = 300, start: int = 0) -> list[Trade]:
+    """Replays the live engine: one position per symbol, models checked in order (SMC first),
+    each with its own target, time stop and daily cap. Entries only from bar `start`."""
     m5, m5_last = to_m5(m1)
-    max_hold = int(risk_cfg.get("max_hold_minutes", 30))
+    default_hold = int(risk_cfg.get("max_hold_minutes", 30))
     max_spread_to_sl = risk_cfg.get("max_spread_to_sl", 0.25)
     max_trades = risk_cfg.get("max_trades_per_day", 6)
+    cooldown = risk_cfg.get("loss_cooldown_minutes") or 0
+    last_exit = None  # (bar index, side, r) of the last closed trade
 
     trades: list[Trade] = []
     pos: Trade | None = None
-    pos_idx = 0
+    pos_idx, pos_hold = 0, default_hold
     pending = None
     seen: set[str] = set()
-    per_day: dict[str, int] = {}
-    m5_done, bias, bias_at = 0, None, -1
+    per_day: dict = {}
+    m5_done = 0
+    atrs = None
 
-    for t in range(entry_bars, len(m1)):
+    for t in range(max(entry_bars, 1), len(m1)):
         if pending is not None:  # fill at this bar's open
-            buy = pending.side == "buy"
-            fill = m1.open[t] + (spread if buy else 0.0)
-            sig = pending.repriced(fill, params.reward_risk)
+            sig, model = pending
             pending = None
+            buy = sig.side == "buy"
+            fill = m1.open[t] + (spread if buy else 0.0)
+            sig = sig.repriced(fill, model["rr"])
             if (buy and sig.sl < fill) or (not buy and sig.sl > fill):
-                pos, pos_idx = Trade(sig.side, m1.time[t], fill, sig.sl, sig.tp), t
+                pos = Trade(sig.side, m1.time[t], fill, sig.sl, sig.tp, model=model["name"])
+                pos_idx, pos_hold = t, int(model["hold"] or default_hold)
 
         if pos is not None:
             buy = pos.side == "buy"
@@ -112,35 +150,63 @@ def simulate(m1: Bars, params: SmcParams, spread: float, sessions, risk_cfg: dic
             hit_tp = hi >= pos.tp if buy else lo <= pos.tp
             if hit_sl or hit_tp:  # both in one bar -> assume the stop (conservative)
                 pos.exit, pos.outcome = (pos.sl, "sl") if hit_sl else (pos.tp, "tp")
-            elif t - pos_idx + 1 >= max_hold:
+            elif t - pos_idx + 1 >= pos_hold:
                 pos.exit = m1.close[t] + (0 if buy else spread)
                 pos.outcome = "time"
             if pos.exit is not None:
                 pos.exit_time = m1.time[t]
                 trades.append(pos)
+                last_exit = (t, pos.side, pos.r)
                 pos = None
 
         while m5_done < len(m5_last) and m5_last[m5_done] <= t:
             m5_done += 1
-        if m5_done != bias_at:
-            bias_at = m5_done
-            bias = structure_bias(m5.slice(max(0, m5_done - trend_bars), m5_done),
-                                  params.trend_swing_length)
-
-        if pos is not None or pending is not None:
+        if pos is not None or pending is not None or t < start:
             continue
         close_time = m1.time[t] + timedelta(minutes=1)
         if not in_session(close_time, sessions):
             continue
-        sig = find_entry(m1.slice(t - entry_bars + 1, t + 1), bias, params)
-        if sig is None or sig.setup_key in seen:
-            continue
-        seen.add(sig.setup_key)
+        m1w = m1.slice(t - entry_bars + 1, t + 1)
+        m5w = m5.slice(max(0, m5_done - trend_bars), m5_done)
         day, _ = sast_day_start(close_time)
-        if per_day.get(day, 0) >= max_trades or spread > max_spread_to_sl * sig.risk:
-            continue
-        per_day[day] = per_day.get(day, 0) + 1
-        pending = sig
+        ema_dir = strength = None
+        local = close_time.astimezone(SAST)
+        clock = local.hour * 60 + local.minute
+        for model in models:
+            sig = model["fn"](m1w, m5w, m5_done)
+            if sig is None or sig.setup_key in seen:
+                continue
+            seen.add(sig.setup_key)
+            mcfg = model.get("cfg") or {}
+            if last_exit and last_exit[2] < 0 and last_exit[1] == sig.side and \
+                    t - last_exit[0] < cooldown:
+                continue  # same cooldown as the live engine
+            if any(mcfg.get(k) is not None for k in
+                   ("require_ema_trend", "max_spread_to_sl", "min_atr_percentile", "max_run_atr",
+                    "min_trend_atr", "hours")):
+                if ema_dir is None:
+                    ema_dir = ema_trend_dir(m5w)
+                    strength = trend_strength(m5w)
+                pct = None
+                if mcfg.get("min_atr_percentile") is not None:
+                    if atrs is None:
+                        atrs = atr_series(m1.high, m1.low, m1.close)
+                    pct = atr_percentile(atrs[max(0, t - ATR_LOOKBACK): t + 1])
+                if atrs is None:
+                    atrs = atr_series(m1.high, m1.low, m1.close)
+                run = run_atr(m1.close[max(0, t - 15): t + 1], atrs[t])
+                if check(mcfg, sig.side, sig.risk, ema_dir=ema_dir, spread=spread, atr_pct=pct,
+                         run=run, strength=strength, clock=clock):
+                    continue  # same filters as the live engine (signals/filters.py)
+            if per_day.get(day, 0) >= max_trades or spread > max_spread_to_sl * sig.risk:
+                continue
+            if model["max_trades"] is not None and \
+                    per_day.get((day, model["name"]), 0) >= model["max_trades"]:
+                continue
+            per_day[day] = per_day.get(day, 0) + 1
+            per_day[(day, model["name"])] = per_day.get((day, model["name"]), 0) + 1
+            pending = (sig, model)
+            break
     return trades
 
 
@@ -162,6 +228,56 @@ def report(trades: list[Trade]) -> str:
             f"max DD {dd:.2f}R | exits TP {by['tp']} SL {by['sl']} time {by['time']}")
 
 
+def report_by_model(trades: list[Trade]) -> list[str]:
+    names = sorted({t.model for t in trades})
+    lines = [f"  {n:<6} {report([t for t in trades if t.model == n])}" for n in names]
+    if len(names) > 1:
+        lines.append(f"  {'all':<6} {report(trades)}")
+    return lines or ["  No trades."]
+
+
+def model_cfgs(cfg: dict) -> tuple[dict, dict]:
+    """(smc, scalp) settings as the live engine merges them."""
+    strategies = cfg.get("strategies") or {}
+    return ({**(cfg.get("strategy") or {}), **(strategies.get("smc") or {})},
+            strategies.get("scalp") or {})
+
+
+def walk_forward(m1: Bars, cfg: dict, spread: float, sessions, train_frac: float = 2 / 3):
+    """Tune scalp on the first part, then test everything on the untouched rest."""
+    strat = cfg.get("strategy", {})
+    smc_cfg, scalp_cfg = model_cfgs(cfg)
+    risk_cfg = cfg.get("risk", {})
+    eb, tb = strat.get("entry_bars", 150), strat.get("trend_bars", 300)
+    split = int(len(m1) * train_frac)
+    train = m1.slice(0, split)
+    base = ScalpParams.from_cfg(scalp_cfg)
+
+    grid = []
+    for rr in (1.0, 1.2, 1.5):
+        for pb in (4, 6, 8):
+            p = replace(base, reward_risk=rr, pullback_bars=pb)
+            tr = simulate_models(train, [scalp_model(p, scalp_cfg)], spread, sessions, risk_cfg, eb, tb)
+            net = sum(t.r for t in tr)
+            grid.append((net if len(tr) >= 10 else float("-inf"), rr, pb, len(tr), net))
+    grid.sort(reverse=True)
+    _, rr, pb, n, net = grid[0]
+    best = replace(base, reward_risk=rr, pullback_bars=pb)
+
+    out = [f"Train {train.time[0]:%d %b} – {train.time[-1]:%d %b} ({split} bars). "
+           f"Best scalp: reward_risk {rr}, pullback_bars {pb} ({n} trades, {net:+.2f}R)",
+           f"Test  {m1.time[split]:%d %b} – {m1.time[-1]:%d %b} (untouched):"]
+    smc = smc_model(SmcParams.from_cfg(strat), smc_cfg)
+    for label, models in (("SMC alone", [smc]),
+                          ("scalp alone (tuned)", [scalp_model(best, scalp_cfg)]),
+                          ("SMC + scalp (tuned)", [smc_model(SmcParams.from_cfg(strat), smc_cfg),
+                                                   scalp_model(best, scalp_cfg)])):
+        tr = simulate_models(m1, models, spread, sessions, risk_cfg, eb, tb, start=split)
+        out.append(f" {label}:")
+        out += report_by_model(tr)
+    return out, best
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("--symbol", required=True, help="base name from config, e.g. XAUUSD")
@@ -172,6 +288,12 @@ def main(argv=None):
     ap.add_argument("--utc-offset", type=float, help="hours the CSV times are ahead of UTC")
     ap.add_argument("--spread", type=float, help="price units; default from config")
     ap.add_argument("--trades-csv", help="write every simulated trade here")
+    ap.add_argument("--strategy", default="smc",
+                    help="a model name from config (smc, scalp, btc_scalp...), or 'all'/'both'")
+    ap.add_argument("--include-signal-only", action="store_true",
+                    help="also test models whose enabled_symbols leave out this symbol")
+    ap.add_argument("--walk-forward", action="store_true",
+                    help="tune scalp on the first 2/3, test all on the last 1/3")
     args = ap.parse_args(argv)
 
     cfg = load_config()
@@ -191,16 +313,39 @@ def main(argv=None):
     spread = args.spread if args.spread is not None else \
         cfg.get("backtest", {}).get("spread", {}).get(args.symbol, 0.0)
     strat = cfg.get("strategy", {})
-    trades = simulate(m1, SmcParams.from_cfg(strat), spread, sym_cfg.get("sessions", "always"),
-                      cfg.get("risk", {}), strat.get("entry_bars", 150), strat.get("trend_bars", 300))
+    sessions = sym_cfg.get("sessions", "always")
     print(f"{args.symbol}: {len(m1)} M1 bars, spread {spread}")
-    print(report(trades))
+    if args.walk_forward:
+        lines, _ = walk_forward(m1, cfg, spread, sessions)
+        print("\n".join(lines))
+        return
+    models = []
+    for name, kind, mcfg in strategy_models(cfg):
+        if args.strategy not in (name, "both", "all"):
+            continue
+        if mcfg.get("symbols") is not None and args.symbol not in mcfg["symbols"]:
+            continue  # this model doesn't run on the symbol at all
+        if args.strategy != name and not mcfg.get("enabled", name == "smc"):
+            continue
+        only = mcfg.get("enabled_symbols")
+        if only is not None and args.symbol not in only and not args.include_signal_only:
+            print(f"({name} only logs signals on {args.symbol}; --include-signal-only tests it anyway)")
+            continue
+        models.append(smc_model(SmcParams.from_cfg(strat), mcfg) if kind == "smc" else
+                      scalp_model(ScalpParams.from_cfg(mcfg), mcfg, name))
+    trades = simulate_models(m1, models, spread, sessions, cfg.get("risk", {}),
+                             strat.get("entry_bars", 150), strat.get("trend_bars", 300))
+    if args.strategy == "smc":
+        print(report(trades))
+    else:
+        print("\n".join(report_by_model(trades)))
     if args.trades_csv:
         with open(args.trades_csv, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
-            w.writerow(["side", "entry_time", "entry", "sl", "tp", "exit_time", "exit", "outcome", "r"])
+            w.writerow(["model", "side", "entry_time", "entry", "sl", "tp", "exit_time", "exit",
+                        "outcome", "r"])
             for tr in trades:
-                w.writerow([tr.side, tr.entry_time.isoformat(), tr.entry, tr.sl, tr.tp,
+                w.writerow([tr.model, tr.side, tr.entry_time.isoformat(), tr.entry, tr.sl, tr.tp,
                             tr.exit_time.isoformat(), tr.exit, tr.outcome, round(tr.r, 3)])
 
 

@@ -83,6 +83,10 @@ class FakeClient:
         self.open_positions.remove(pos)
         return OrderResult(True, pos.ticket, self.bid, pos.volume, "closed")
 
+    def history(self, symbol, tf, start, end):
+        self.history_calls = getattr(self, "history_calls", 0) + 1
+        return getattr(self, "hist", Bars([], [], [], [], []))
+
     def closed_result(self, ticket, since):
         from exness.api import ClosedTrade
         return ClosedTrade(T0 + timedelta(minutes=5), 104.0, 12.5)

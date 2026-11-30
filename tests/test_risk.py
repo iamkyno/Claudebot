@@ -69,3 +69,25 @@ def test_guard_blocks(tmp_path):
     assert "broker" in g.evaluate(sig, _ctx(), GOLD, tight).reason
     (tmp_path / "KILL").touch()
     assert "kill" in g.evaluate(sig, _ctx(), GOLD, SPEC).reason
+
+
+def test_fixed_lot_with_dollar_cap():
+    from risk.guard import fixed_lot
+    from conftest import SPEC
+    # SPEC: tick 0.01 = $1 per lot. 0.01 lots, stop 1.50 away -> 150 ticks * $1 * 0.01 = $1.50
+    assert fixed_lot(2000.0, 1998.5, SPEC, 0.01, 2.0) == (0.01, "")
+    lots, why = fixed_lot(2000.0, 1997.0, SPEC, 0.01, 2.0)
+    assert lots == 0.0 and "$3.00" in why and "cap $2.00" in why
+    assert fixed_lot(2000.0, 1997.0, SPEC, 0.001, None)[0] == 0.01  # raised to broker minimum
+
+
+def test_daily_loss_in_dollars(tmp_path):
+    g = RiskGuard({"max_daily_loss_usd": 3.0, "max_daily_loss_pct": 2.0}, tmp_path)
+    assert not g.daily_loss_hit(_ctx(day_start_equity=10.15, equity=10.0))  # -1.5% but only $0.15
+    assert g.daily_loss_hit(_ctx(day_start_equity=10.15, equity=7.1))
+    assert "$3.0" in g.evaluate(_sig(), _ctx(day_start_equity=10.15, equity=7.0), GOLD, SPEC).reason
+
+
+def test_per_model_daily_cap(tmp_path):
+    ctx = _ctx(model="scalp", model_trades_today=10, model_max_trades=10)
+    assert "10 scalp trades" in RiskGuard({}, tmp_path).evaluate(_sig(), ctx, GOLD, SPEC).reason

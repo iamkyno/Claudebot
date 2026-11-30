@@ -160,7 +160,7 @@ def test_connect_discovers_access_point_and_limits():
     api = _api(FakeExness())
     assert api.access_point == "https://ap-1.exness.example"
     assert api.currency == "USD" and api.max_candles == 500
-    assert api.limiter.rules["getCandleHistory"] == (50, 1.0)
+    assert api.limiter.rules["getCandleHistory"] == (50, 1.5)  # 1s window + 50% margin
     acct = api.account()
     assert acct.equity == 1012.5 and acct.login == "42"
 
@@ -240,3 +240,51 @@ def test_rate_limiter_waits():
     for _ in range(3):
         rl.acquire("op")
     assert slept and slept[0] == pytest.approx(1.01)
+
+
+def test_bare_gateway_host_gets_https():
+    from exness.api import _https_origin
+    assert _https_origin("api.exness.com") == "https://api.exness.com"
+    assert _https_origin(" https://api.exness.com/ ") == "https://api.exness.com"
+    with pytest.raises(ExnessApiError):
+        _https_origin("http://api.exness.com")
+
+
+def test_rate_limited_get_waits_and_retries():
+    fake = FakeExness()
+    api = _api(fake)
+    hits = []
+    orig = fake.route
+
+    def flaky(method, host, path, query, body):
+        if path.endswith("/snapshot") and not hits:
+            hits.append(1)
+            return fake.ok({"code": 3015, "error_message": "REQUEST_RATE_LIMIT"}, 429)
+        return orig(method, host, path, query, body)
+
+    fake.route = flaky
+    assert api.account().equity == 1012.5 and hits == [1]
+
+
+def test_transient_401_on_read_is_resigned_and_retried():
+    fake = FakeExness()
+    api = _api(fake)
+    hits = []
+    orig = fake.route
+
+    def flaky(method, host, path, query, body):
+        if path.endswith("/snapshot") and not hits:
+            hits.append(1)
+            return fake.ok({"code": 1000, "error_message": "AUTH_INVALID_API_KEY"}, 401)
+        return orig(method, host, path, query, body)
+
+    fake.route = flaky
+    assert api.account().equity == 1012.5
+
+
+def test_persistent_401_still_raises():
+    fake = FakeExness()
+    api = _api(fake)
+    fake.route = lambda *a: fake.ok({"code": 1000, "error_message": "AUTH_INVALID_API_KEY"}, 401)
+    with pytest.raises(ExnessApiError, match="AUTH_INVALID_API_KEY"):
+        api.account()
