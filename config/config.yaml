@@ -90,6 +90,8 @@ strategies:
     type: scalp
     enabled: true
     symbols: [BTCUSD]            # runs only on BTC
+    enabled_symbols: []          # BTC trading off since 1 Dec 2026, pending a year-long test:
+                                 # signal-only. Delete this setting to trade BTC again
     hours: "04:00-20:00"         # SAST; 20:00-04:00 lost on BTC in both periods
     min_trend_atr: 0.5           # M5 EMA20/50 gap at least 0.5 ATR: a firm trend, not a drift
     reward_risk: 1.5             # BTC needed room: 1.0R targets lost to the spread

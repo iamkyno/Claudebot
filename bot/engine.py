@@ -6,11 +6,13 @@ import bisect
 import json
 import logging
 import os
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from config.settings import strategy_models
 from execution.executor import ModeError
+from exness.api import OrderNotAccepted
 from risk.guard import (SAST, Context, Decision, RiskGuard, fixed_lot, in_session, lot_size,
                         sast_day_start)
 from signals.filters import (atr_percentile, atr_series, check, ema_trend_dir, ordinal, run_atr,
@@ -20,6 +22,12 @@ from signals.scalp import trend as scalp_trend
 from signals.smc import SmcParams, find_entry, structure_bias
 
 log = logging.getLogger(__name__)
+
+# An unconfirmed order is linked to a trade only if it opened this close to the send time
+# (either side, as the Mac's clock and the server's can differ)...
+MATCH_WINDOW = timedelta(seconds=60)
+# ...and, with no operation ID, counts as not placed only if nothing has opened by then.
+CONFIRM_WAIT = timedelta(minutes=5)
 
 
 def _utcnow() -> datetime:
@@ -54,6 +62,7 @@ class Engine:
         self._last_bar: dict[str, datetime] = {}
         self._m5: dict[str, tuple[datetime, object]] = {}
         self._loss_alerted_day = None
+        self._stuck_alerted: set[int] = set()
         self.root = root
         self.symbol_status: dict[str, dict] = {}
         self.last_error: dict | None = None
@@ -97,12 +106,14 @@ class Engine:
     def run_once(self):
         now = self.now()
         due = any(self._bar_due(n, now) for n in self.symbols.values())
-        if not due and not (self.mode != "dry-run" and self.journal.open_orders(self.mode)):
+        if not due and not (self.mode != "dry-run" and (
+                self.journal.open_orders(self.mode) or self.journal.pending_orders(self.mode))):
             self.write_status(now)  # heartbeat only; no API calls this pass
             return
         equity = self.client.account().equity
         day, day_start_utc = sast_day_start(now)
         start_equity = self.journal.day_start_equity(day, self.mode, equity)
+        self._check_pending(now)  # first, so a trade it finds is synced in this pass
         self._sync_positions(now)
         for name in self.symbols.values():
             try:
@@ -146,6 +157,57 @@ class Engine:
             os.replace(tmp, path)
         except Exception:
             log.debug("status write failed", exc_info=True)
+
+    # --- orders whose result is unknown ----------------------------------------------
+    def _check_pending(self, now: datetime):
+        """Find out what happened to unconfirmed orders. Only reads; never resends."""
+        if self.mode == "dry-run":
+            return
+        for order in self.journal.pending_orders(self.mode):
+            try:
+                self._check_order(order, now)
+            except Exception as e:  # still pending, so its symbol stays blocked
+                log.warning(f"{order['symbol']}: couldn't check order #{order['id']}: {e}")
+                self.record_error(f"{order['symbol']}: couldn't check order #{order['id']}: {e}")
+
+    def _check_order(self, order, now: datetime):
+        oid, name, op = order["id"], order["symbol"], order["operation_id"]
+        status = self.client.operation_status(op) if op else None
+        if status in ("rejected", "failed"):
+            self._not_placed(order, f"Exness: {status}")
+            return
+        sent = datetime.fromisoformat(order["opened_at"])
+        known = set(json.loads(order["known_tickets"] or "[]")) | self.journal.tickets(self.mode)
+        found = self.client.find_opened(name, order["side"], sent - MATCH_WINDOW,
+                                        sent + CONFIRM_WAIT, known)
+        if len(found) == 1 and status != "pending":
+            t = found[0]
+            if abs(t.volume - order["volume"]) < 1e-9 and abs(t.created - sent) <= MATCH_WINDOW:
+                if self.journal.confirm_order(oid, t.ticket, "confirmed by a later check",
+                                              t.price, t.volume, t.created):
+                    log.info(f"{name}: order #{oid} was placed, ticket {t.ticket}")
+                    self.notifier.send(f"{name}: unconfirmed order #{oid} was placed "
+                                       f"(ticket {t.ticket}). The bot is tracking it.")
+                return
+        if now - sent <= CONFIRM_WAIT:
+            return
+        if not found and not op:
+            self._not_placed(order, "no matching trade found on Exness")
+        elif oid not in self._stuck_alerted:
+            self._stuck_alerted.add(oid)
+            seen = ", ".join(str(t.ticket) for t in found) or "none"
+            msg = (f"{name}: can't tell what happened to order #{oid} (status: "
+                   f"{status or 'unknown'}, possible tickets: {seen}). New {name} trades stay "
+                   "blocked. Check Exness, then run: python -m journal.resolve")
+            log.error(msg)
+            self.record_error(msg)
+            self.notifier.send(msg)
+
+    def _not_placed(self, order, why: str):
+        if self.journal.reject_order(order["id"], why):
+            log.info(f"{order['symbol']}: order #{order['id']} wasn't placed: {why}")
+            self.notifier.send(f"{order['symbol']}: unconfirmed order #{order['id']} wasn't "
+                               f"placed ({why}). New trades are allowed again.")
 
     # --- open/closed position upkeep -----------------------------------------------
     def _sync_positions(self, now: datetime):
@@ -283,7 +345,9 @@ class Engine:
             log.info(f"{name}: {tag} {sig.side} signal logged only (not enabled for this symbol)")
             return
 
-        why = self._cooldown(name, sig.side, now)
+        pending = self.journal.pending_orders(self.mode, name)
+        why = (f"order #{pending[0]['id']} is still unconfirmed" if pending
+               else self._cooldown(name, sig.side, now))
         if why:
             self.journal.set_decision(sid, "blocked", why)
             log.info(f"{name}: {tag} {sig.side} signal skipped: {why}")
@@ -315,25 +379,56 @@ class Engine:
                 self.notifier.send("Daily loss limit hit — no new trades until SAST midnight.")
             return
 
+        oid = None
+
+        def on_send(known):
+            nonlocal oid
+            oid = self.journal.begin_order(sid, self.mode, name, sig.side, volume, sig.entry,
+                                           sig.sl, sig.tp, self.now(), tag, known)
+
+        def on_ack(operation_id):
+            try:
+                self.journal.set_operation(oid, operation_id)
+            except sqlite3.Error:  # already sent: keep waiting for the result
+                log.exception(f"{name}: couldn't save operation {operation_id} "
+                              f"for order #{oid}")
+
         try:
             res = self.executor.place(name, sig.side, volume, sig.sl, sig.tp, sig.entry,
-                                      comment=f"{tag}#{sid}")
+                                      comment=f"{tag}#{sid}", on_send=on_send, on_ack=on_ack)
         except ModeError as e:
             self.journal.set_decision(sid, "refused", str(e))
             log.error(str(e))
             self.notifier.send(f"Order refused: {e}")
             return
         except Exception as e:  # API/network error: record it, don't lose the signal
-            self.journal.set_decision(sid, "failed", str(e))
+            if oid is not None and not isinstance(e, OrderNotAccepted):
+                log.exception(f"{name}: order #{oid} unconfirmed")
+                self.record_error(f"{name}: order #{oid} unconfirmed, checking Exness: {e}")
+                self.notifier.send(f"{name} {tag} order #{oid} is unconfirmed: {e}\n"
+                                   f"It may be open, so don't place it again. New {name} trades "
+                                   "are blocked while the bot checks Exness.")
+                self.journal.set_decision(sid, "unconfirmed", str(e))
+                return
             log.exception(f"{name}: order failed")
+            if oid is None:
+                self.journal.set_decision(sid, "failed", str(e))
+            else:
+                self.journal.reject_order(oid, str(e))
             self.notifier.send(f"{name} {tag} order failed: {e}")
             return
         if not res.ok:
-            self.journal.set_decision(sid, "failed", res.message)
+            if oid is None:
+                self.journal.set_decision(sid, "failed", res.message)
+            else:
+                self.journal.reject_order(oid, res.message)
             self.notifier.send(f"{name} {tag} order failed: {res.message}")
             return
-        self.journal.set_decision(sid, "placed", res.message)
-        self.journal.record_order(sid, self.mode, name, sig.side, res.volume, res.price or sig.entry,
-                                  sig.sl, sig.tp, res.ticket, now, tag)
+        if oid is None:  # dry run: nothing was sent
+            self.journal.set_decision(sid, "placed", res.message)
+            self.journal.record_order(sid, self.mode, name, sig.side, res.volume,
+                                      res.price or sig.entry, sig.sl, sig.tp, res.ticket, now, tag)
+        else:
+            self.journal.confirm_order(oid, res.ticket, res.message, res.price, res.volume)
         self.notifier.trade_opened(self.mode, name, sig.side, res.volume, res.price or sig.entry,
                                    sig.sl, sig.tp, sig.reason, tag)

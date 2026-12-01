@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import re
+import socket
 import time
 import urllib.error
 import urllib.parse
@@ -38,6 +39,23 @@ class ExnessApiError(RuntimeError):
     def __init__(self, message: str, status: int | None = None, code: int | None = None):
         super().__init__(message)
         self.status, self.code = status, code
+
+
+class OrderNotAccepted(ExnessApiError):
+    """The order definitely didn't reach the market. Any other error raised after
+    market_order() calls on_send means it may have been filled."""
+
+
+# Synchronous refusals, sent before Exness accepts an order. 5xx, 408 and 409 are unclear.
+_REFUSED = (400, 401, 403, 404, 429)
+
+
+@dataclass(frozen=True)
+class OpenedTrade:
+    ticket: int
+    price: float
+    volume: float
+    created: datetime
 
 
 @dataclass(frozen=True)
@@ -211,7 +229,8 @@ class ExnessApi:
 
     # --- plumbing ----------------------------------------------------------------------
     def _request(self, method: str, path: str, op: str, query: list | None = None,
-                 body: dict | None = None, base: str | None = None, mutating: bool = False):
+                 body: dict | None = None, base: str | None = None, mutating: bool = False,
+                 retry_network: bool = False):
         if mutating and not self.allow_trading:
             raise ExnessApiError("Trading calls are disabled (dry-run).")
         qs = urllib.parse.urlencode([(k, v) for k, v in (query or []) if v is not None])
@@ -227,8 +246,18 @@ class ExnessApi:
             if attempt:  # fresh timestamp + signature for the retry
                 headers.update(signed_headers(self.api_key, self.key, method, path_q, raw, idem))
             self.limiter.acquire(op)
-            status, ctype, data = self._transport(method, (base or self.access_point) + path_q,
-                                                  headers, raw if body is not None else None)
+            try:
+                status, ctype, data = self._transport(
+                    method, (base or self.access_point) + path_q,
+                    headers, raw if body is not None else None)
+            except OSError as e:  # timeout, reset, DNS
+                # Opt-in, once, reads only: a timed-out order may have been filled, and
+                # retrying reads between the quote and the order would make the price stale.
+                if not retry_network or mutating or attempt:
+                    raise
+                log.warning(f"{op}: {e}, retrying in 1.5s")
+                self._sleep(1.5)
+                continue
             # Exness: on 401 rebuild the signature and retry; on 429 wait. Reads only,
             # so an order is never sent twice.
             if status not in (401, 429) or mutating or attempt == 2:
@@ -274,7 +303,7 @@ class ExnessApi:
         pass
 
     def account(self):
-        st = self._snapshot().get("account_state") or {}
+        st = self._snapshot(retry_network=True).get("account_state") or {}
         return SimpleNamespace(login=self.account_id, server=self.access_point,
                                currency=self.currency, balance=float(st.get("balance", 0)),
                                equity=float(st.get("equity", 0)))
@@ -358,8 +387,9 @@ class ExnessApi:
         return self._bars(rows)
 
     # --- trading state -----------------------------------------------------------------
-    def _snapshot(self) -> dict:
-        return self._request("GET", self._acct("trading", "/snapshot"), "getTradingStateSnapshot")
+    def _snapshot(self, retry_network: bool = False) -> dict:
+        return self._request("GET", self._acct("trading", "/snapshot"), "getTradingStateSnapshot",
+                             retry_network=retry_network)
 
     def positions(self, symbol: str | None = None) -> list:
         out = []
@@ -396,7 +426,11 @@ class ExnessApi:
         return f"{volume:.{decimals}f}"
 
     def market_order(self, symbol: str, side: str, volume: float, sl: float, tp: float,
-                     comment: str = "") -> OrderResult:
+                     comment: str = "", on_send=None, on_ack=None) -> OrderResult:
+        """on_send(known_tickets) runs just before the order is sent; if it raises, nothing
+        is sent. on_ack(operation_id) runs once Exness accepts it."""
+        if not self.allow_trading:
+            raise ExnessApiError("Trading calls are disabled (dry-run).")
         before = {p.ticket for p in self.positions(symbol)}
         body = {"instrument": symbol, "side": side, "volume": self._fmt_volume(symbol, volume),
                 "stop_loss_price": self._fmt_price(symbol, sl),
@@ -405,10 +439,25 @@ class ExnessApi:
             bid, ask, _ = self.tick(symbol)
             body["price"] = self._fmt_price(symbol, ask if side == "buy" else bid)
             body["deviation"] = str(self.deviation)
-        ack = self._request("POST", self._acct("trading", "/positions"), "openPosition",
-                            body=body, mutating=True)
+        if on_send:
+            on_send(sorted(before))
+        try:
+            ack = self._request("POST", self._acct("trading", "/positions"), "openPosition",
+                                body=body, mutating=True)
+        except ExnessApiError as e:
+            if e.status in _REFUSED:
+                raise OrderNotAccepted(str(e), e.status, e.code) from e
+            raise
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, (socket.gaierror, ConnectionRefusedError)):
+                raise OrderNotAccepted(f"couldn't connect: {e.reason}") from e
+            raise
+        if on_ack and ack.get("operation_id"):
+            on_ack(str(ack["operation_id"]))
         st = self._wait(ack)
-        if st.get("status") != "confirmed":
+        if st.get("status") not in ("confirmed", "rejected", "failed"):
+            raise ExnessApiError(f"order still {st.get('status')} after {self.order_timeout:g}s")
+        if st["status"] != "confirmed":
             return OrderResult(False, None, 0.0, 0.0,
                                f"{st.get('status')} {st.get('error_code', '')} "
                                f"{st.get('error_message', '')}".strip())
@@ -418,8 +467,56 @@ class ExnessApi:
                 p = max(new, key=lambda x: x.create_time)
                 return OrderResult(True, p.ticket, p.open_price, p.volume, "confirmed")
             self._sleep(0.5)
-        log.warning(f"{symbol}: order confirmed but the new position wasn't in the snapshot")
-        return OrderResult(True, None, 0.0, volume, "confirmed, position not located")
+        raise ExnessApiError("order confirmed, but its position wasn't in the snapshot")
+
+    def operation_status(self, operation_id: str) -> str | None:
+        """pending | confirmed | rejected | failed, or None once Exness no longer has it
+        (it keeps operations for 24 hours)."""
+        try:
+            return self._request("GET", self._acct("trading", f"/operations/{operation_id}"),
+                                 "getOperationStatus").get("status")
+        except ExnessApiError as e:
+            if e.status == 404:
+                return None
+            raise
+
+    def find_opened(self, symbol: str, side: str, start: datetime, end: datetime,
+                    known: set) -> list[OpenedTrade]:
+        """Trades opened from start to end, including ones already closed, except `known`
+        tickets. Raises if it can't read everything: an empty list means there are none.
+        The API doesn't return order comments, so the caller has to judge the match."""
+        found = {}
+        # Open positions first: one that closes between the two reads is still in the deals.
+        for p in self._snapshot().get("positions") or []:
+            created = _parse_time(p["create_time"])
+            if (p["instrument"] == symbol and p["direction"] == side
+                    and int(p["position_id"]) not in known and start <= created <= end):
+                found[int(p["position_id"])] = OpenedTrade(
+                    int(p["position_id"]), float(p.get("open_price") or 0),
+                    float(p.get("initial_volume") or p["volume"]), created)
+        query = [("from", _iso(start)), ("deal_type", "open"), ("limit", 200)]
+        if end + timedelta(seconds=1) < self._now():
+            query.insert(1, ("to", _iso(end + timedelta(seconds=1))))
+        for _ in range(10):
+            page = self._request("GET", self._acct("history", "/deals"), "getDealsHistory", query)
+            for d in (i["deal"] for i in page.get("items") or []):
+                created = _parse_time(d["create_time"])
+                # Optional fields rule a deal out only if they're present and different
+                if (d["type"] != "open" or d.get("instrument", symbol) != symbol
+                        or d.get("direction", side) != side or not start <= created <= end):
+                    continue
+                if not d.get("position_id"):
+                    raise ExnessApiError(f"deal {d['deal_id']} has no position_id")
+                ticket = int(d["position_id"])
+                if ticket not in known:
+                    found.setdefault(ticket, OpenedTrade(ticket, float(d.get("price") or 0),
+                                                         float(d.get("volume") or 0), created))
+            if not page.get("has_more"):
+                return list(found.values())
+            if not page.get("next_cursor"):
+                break
+            query = [("cursor", page["next_cursor"]), ("limit", 200)]
+        raise ExnessApiError("deal history is incomplete")
 
     def close_position(self, pos, comment: str = "time stop") -> OrderResult:
         ack = self._request("DELETE", self._acct("trading", f"/positions/{pos.ticket}"),

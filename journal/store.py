@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -29,7 +30,7 @@ CREATE TABLE IF NOT EXISTS orders (
     side TEXT NOT NULL,
     volume REAL, price REAL, sl REAL, tp REAL,
     ticket INTEGER,
-    status TEXT NOT NULL,          -- open | closed | dry-run
+    status TEXT NOT NULL,          -- pending | open | closed | dry-run
     opened_at TEXT NOT NULL,
     closed_at TEXT, exit_price REAL, profit REAL
 );
@@ -54,6 +55,10 @@ class Journal:
             if "strategy" not in cols:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN strategy TEXT NOT NULL "
                                 "DEFAULT 'smc'")
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(orders)")}
+        for col in ("operation_id", "known_tickets"):  # used to check unconfirmed orders
+            if col not in cols:
+                self.db.execute(f"ALTER TABLE orders ADD COLUMN {col} TEXT")
         self.db.commit()
 
     def record_signal(self, mode, symbol, sig, ts: datetime) -> int | None:
@@ -81,6 +86,60 @@ class Journal:
              opened_at.isoformat(), strategy))
         self.db.commit()
         return cur.lastrowid
+
+    # --- orders being sent: saved as 'pending' first, so a crash can't lose a trade -------
+    def begin_order(self, signal_id, mode, symbol, side, volume, price, sl, tp,
+                    sent_at: datetime, strategy: str, known_tickets) -> int:
+        with self.db:
+            return self.db.execute(
+                "INSERT INTO orders (signal_id, mode, symbol, side, volume, price, sl, tp,"
+                " status, opened_at, strategy, known_tickets)"
+                " VALUES (?,?,?,?,?,?,?,?,'pending',?,?,?)",
+                (signal_id, mode, symbol, side, volume, price, sl, tp, sent_at.isoformat(),
+                 strategy, json.dumps(list(known_tickets)))).lastrowid
+
+    def set_operation(self, order_id: int, operation_id: str):
+        with self.db:
+            self.db.execute("UPDATE orders SET operation_id=? WHERE id=?",
+                            (operation_id, order_id))
+
+    def confirm_order(self, order_id: int, ticket: int, note: str, price: float | None = None,
+                      volume: float | None = None, opened_at: datetime | None = None) -> bool:
+        """pending -> open. False if the order wasn't pending any more."""
+        with self.db:
+            cur = self.db.execute(
+                "UPDATE orders SET status='open', ticket=?, price=COALESCE(?, price),"
+                " volume=COALESCE(?, volume), opened_at=COALESCE(?, opened_at)"
+                " WHERE id=? AND status='pending'",
+                (ticket, price or None, volume or None,
+                 opened_at.isoformat() if opened_at else None, order_id))
+            if cur.rowcount:
+                self.db.execute("UPDATE signals SET decision='placed', note=? WHERE id="
+                                "(SELECT signal_id FROM orders WHERE id=?)", (note, order_id))
+        return bool(cur.rowcount)
+
+    def reject_order(self, order_id: int, note: str) -> bool:
+        """Remove a pending order that was never placed; its signal keeps the reason."""
+        with self.db:
+            row = self.db.execute("SELECT signal_id FROM orders WHERE id=? AND "
+                                  "status='pending'", (order_id,)).fetchone()
+            if row is None:
+                return False
+            self.db.execute("DELETE FROM orders WHERE id=? AND status='pending'", (order_id,))
+            self.db.execute("UPDATE signals SET decision='failed', note=? WHERE id=?",
+                            (note, row["signal_id"]))
+        return True
+
+    def pending_orders(self, mode: str, symbol: str | None = None) -> list[sqlite3.Row]:
+        q, args = "SELECT * FROM orders WHERE mode=? AND status='pending'", [mode]
+        if symbol:
+            q += " AND symbol=?"
+            args.append(symbol)
+        return self.db.execute(q + " ORDER BY id", args).fetchall()
+
+    def tickets(self, mode: str) -> set[int]:
+        return {r[0] for r in self.db.execute(
+            "SELECT ticket FROM orders WHERE mode=? AND ticket IS NOT NULL", (mode,))}
 
     def open_orders(self, mode: str) -> list[sqlite3.Row]:
         return self.db.execute(

@@ -147,9 +147,30 @@ target are both hit in the same bar, it assumes the stop.
 
 ## Journal
 
-Every signal, the decision on it (placed / blocked + why / refused / failed), every order and
+Every signal, the decision on it (placed / blocked + why / refused / failed /
+unconfirmed), every order and
 its closed P/L goes to `journal/journal.db` (SQLite). `python -m journal.export` writes
 `signals.csv` and `orders.csv`.
+
+### Unconfirmed orders
+
+Each live order is saved as `pending` before it's sent. If its result is unclear (a timeout, a
+crash, a 5xx error), the bot never resends it. It blocks new trades on that symbol, even after a
+restart, and checks Exness using the operation ID if there is one, plus open positions and deal
+history. It starts tracking the trade only if there's exactly one new trade with the same symbol,
+side and volume, opened within 60 seconds of the order. With no operation ID, it treats the order
+as not placed only if no possible match opened within 5 minutes. Exness doesn't return order
+comments, so an identical trade you place by hand within that minute could be mistaken for the
+bot's.
+
+If it still can't tell, it alerts you and keeps the symbol blocked. Check Exness, then run one of
+these with the venv active (`source venv/bin/activate`):
+
+```
+python -m journal.resolve                   # list unconfirmed orders
+python -m journal.resolve 12 --ticket 345   # it was placed: track this position
+python -m journal.resolve 12 --not-placed   # it wasn't placed: unblock the symbol
+```
 
 ## Layout
 

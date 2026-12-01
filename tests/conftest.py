@@ -51,6 +51,7 @@ class FakeClient:
         self.m1, self.m5 = m1, m5
         self.bid, self.ask, self.equity = bid, ask, equity
         self.orders, self.open_positions = [], []
+        self.op_status, self.found = None, []
 
     def resolve_symbol(self, base):
         return base + "m"
@@ -70,8 +71,16 @@ class FakeClient:
     def positions(self, symbol=None):
         return [p for p in self.open_positions if symbol is None or p.symbol == symbol]
 
-    def market_order(self, symbol, side, volume, sl, tp, comment=""):
+    def operation_status(self, operation_id):
+        return self.op_status
+
+    def find_opened(self, symbol, side, start, end, known):
+        return [t for t in self.found if t.ticket not in known and start <= t.created <= end]
+
+    def market_order(self, symbol, side, volume, sl, tp, comment="", on_send=None, on_ack=None):
         from exness.api import OrderResult
+        if on_send:
+            on_send([p.ticket for p in self.open_positions])
         self.orders.append((symbol, side, volume, sl, tp))
         ticket = 1000 + len(self.orders)
         self.open_positions.append(SimpleNamespace(ticket=ticket, symbol=symbol, type=side,

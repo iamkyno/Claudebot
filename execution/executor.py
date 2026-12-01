@@ -36,7 +36,8 @@ def check_mode(mode: str, account_id: str, cfg: dict) -> None:
 class DryRunExecutor:
     mode = "dry-run"
 
-    def place(self, symbol, side, volume, sl, tp, entry, comment="") -> OrderResult:
+    def place(self, symbol, side, volume, sl, tp, entry, comment="", on_send=None,
+              on_ack=None) -> OrderResult:
         log.info(f"[dry-run] would {side.upper()} {volume} {symbol} @ {entry:.5g} "
                  f"SL {sl:.5g} TP {tp:.5g}")
         return OrderResult(True, None, entry, volume, "dry-run")
@@ -54,9 +55,11 @@ class LiveExecutor:
     def _guard(self):
         check_mode("live", self.client.account_id, self.cfg)  # re-checked on every order
 
-    def place(self, symbol, side, volume, sl, tp, entry, comment="") -> OrderResult:
+    def place(self, symbol, side, volume, sl, tp, entry, comment="", on_send=None,
+              on_ack=None) -> OrderResult:
         self._guard()
-        res = self.client.market_order(symbol, side, volume, sl, tp, comment)
+        res = self.client.market_order(symbol, side, volume, sl, tp, comment,
+                                       on_send=on_send, on_ack=on_ack)
         log.info(f"[live] {side.upper()} {volume} {symbol} -> {res.message}")
         return res
 

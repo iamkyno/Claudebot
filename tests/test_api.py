@@ -1,5 +1,6 @@
 import base64
 import json
+import socket
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
@@ -288,3 +289,56 @@ def test_persistent_401_still_raises():
     fake.route = lambda *a: fake.ok({"code": 1000, "error_message": "AUTH_INVALID_API_KEY"}, 401)
     with pytest.raises(ExnessApiError, match="AUTH_INVALID_API_KEY"):
         api.account()
+
+
+def _time_out(fake, match, times):
+    """Make the first `times` matching requests time out; returns the list of attempts."""
+    hits, orig = [], fake.route
+
+    def route(method, host, path, query, body):
+        if match(method, path):
+            hits.append(1)
+            if len(hits) <= times:
+                raise socket.timeout("The read operation timed out")
+        return orig(method, host, path, query, body)
+
+    fake.route = route
+    return hits
+
+
+def test_account_read_timeout_is_retried_once():
+    fake = FakeExness()
+    api = _api(fake)
+    hits = _time_out(fake, lambda m, p: p.endswith("/snapshot"), 1)
+    assert api.account().equity == 1012.5 and len(hits) == 2
+
+
+def test_account_read_timeout_raises_after_one_retry():
+    fake = FakeExness()
+    api = _api(fake)
+    hits = _time_out(fake, lambda m, p: p.endswith("/snapshot"), 99)
+    with pytest.raises(socket.timeout):
+        api.account()
+    assert len(hits) == 2
+
+
+def test_positions_read_timeout_is_not_retried():
+    fake = FakeExness()
+    api = _api(fake)
+    hits = _time_out(fake, lambda m, p: p.endswith("/snapshot"), 99)
+    with pytest.raises(socket.timeout):
+        api.positions()
+    assert len(hits) == 1
+
+
+def test_timed_out_order_is_never_resent():
+    fake = FakeExness()
+    api = _api(fake)
+    api.allow_trading = True
+    hits = _time_out(fake, lambda m, p: m == "POST", 99)
+    with pytest.raises(socket.timeout):
+        api.market_order("XAUUSDm", "buy", 0.05, 1990.0, 2010.0)
+    assert len(hits) == 1
+    with pytest.raises(socket.timeout):  # even if a caller asks for network retries
+        api._request("POST", "/v1/x", "x", body={}, mutating=True, retry_network=True)
+    assert len(hits) == 2
